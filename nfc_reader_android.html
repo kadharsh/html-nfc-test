@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Simple Android NFC Reader</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial; padding: 18px; max-width:800px; margin:auto; }
+    h1 { font-size: 1.4rem; margin-bottom: 6px }
+    button { padding: 10px 14px; font-size: 1rem; border-radius:8px; border:1px solid #888; background:#f6f6f6; cursor:pointer }
+    button:disabled { opacity: 0.5; cursor: not-allowed }
+    .status { margin-top: 12px; color:#333 }
+    pre { background:#111; color:#eee; padding:12px; border-radius:8px; overflow:auto }
+    table { width:100%; border-collapse: collapse; margin-top:12px }
+    th, td { border:1px solid #ddd; padding:6px 8px; text-align:left }
+    th { background:#f0f0f0 }
+    .small { font-size:0.9rem; color:#666 }
+  </style>
+</head>
+<body>
+  <h1>Simple NFC Reader (Android)</h1>
+  <p class="small">Uses the Web NFC API (NDEF). Open this page in Chrome on Android (secure context required: HTTPS or localhost / installed as PWA).</p>
+
+  <div>
+    <button id="scanBtn">Start scanning for NFC tags</button>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+
+  <div class="status" id="status">Status: <em>idle</em></div>
+
+  <h2>Last tag read</h2>
+  <table id="tagTable">
+    <thead><tr><th>Field</th><th>Value</th></tr></thead>
+    <tbody>
+      <tr><td>Serial number</td><td id="serial">—</td></tr>
+      <tr><td>Records</td><td id="records">—</td></tr>
+    </tbody>
+  </table>
+
+  <h2>Full details / debug</h2>
+  <pre id="debug">No data yet.</pre>
+
+  <script>
+    // Helper: make a Uint8Array from DataView or ArrayBuffer safely
+    function toUint8Array(dataViewOrBuffer) {
+      if (!dataViewOrBuffer) return new Uint8Array();
+      if (dataViewOrBuffer instanceof DataView) {
+        return new Uint8Array(dataViewOrBuffer.buffer, dataViewOrBuffer.byteOffset, dataViewOrBuffer.byteLength);
+      }
+      return new Uint8Array(dataViewOrBuffer);
+    }
+
+    // Decode a "text" NDEF record (per the NDEF text record spec)
+    function decodeTextRecord(record) {
+      try {
+        const bytes = toUint8Array(record.data);
+        if (bytes.length === 0) return '';
+        const status = bytes[0];
+        const langLen = status & 0x3F; // lower 6 bits
+        const isUtf16 = (status & 0x80) !== 0;
+        const encoding = isUtf16 ? 'utf-16' : 'utf-8';
+        const textBytes = bytes.slice(1 + langLen);
+        return new TextDecoder(encoding).decode(textBytes);
+      } catch (e) {
+        return '(failed to decode text)';
+      }
+    }
+
+    // Generic decode to string (for url, mime, unknown)
+    function decodeAsString(record) {
+      try {
+        const bytes = toUint8Array(record.data);
+        return new TextDecoder().decode(bytes);
+      } catch (e) {
+        return '(binary) ' + bytesToHex(toUint8Array(record.data));
+      }
+    }
+
+    function bytesToHex(bytes) {
+      return Array.from(bytes).map(b => b.toString(16).padStart(2,'0')).join(' ');
+    }
+
+    function parseRecord(record) {
+      const out = { recordType: record.recordType || 'unknown', mediaType: record.mediaType || null, id: record.id || null };
+      if (record.recordType === 'text') {
+        out.value = decodeTextRecord(record);
+      } else if (record.recordType === 'url') {
+        out.value = decodeAsString(record);
+      } else if (record.mediaType) {
+        // mime-type record
+        out.value = decodeAsString(record);
+      } else {
+        // fallback: show raw data hex
+        out.value = decodeAsString(record);
+        out.rawHex = bytesToHex(toUint8Array(record.data));
+      }
+      return out;
+    }
+
+    let ndef = null;
+    const scanBtn = document.getElementById('scanBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const statusEl = document.getElementById('status');
+    const serialEl = document.getElementById('serial');
+    const recordsEl = document.getElementById('records');
+    const debugEl = document.getElementById('debug');
+
+    function setStatus(text) { statusEl.innerHTML = 'Status: <em>' + text + '</em>'; }
+
+    async function startScan() {
+      if (!('NDEFReader' in window)) {
+        setStatus('Web NFC API not supported in this browser');
+        alert('This browser does not support Web NFC (NDEFReader). Use Chrome on Android and a secure context (HTTPS).');
+        return;
+      }
+
+      try {
+        ndef = new NDEFReader();
+        setStatus('requesting permission...');
+        // start scan - this will prompt the user for permission to use NFC
+        await ndef.scan();
+
+        setStatus('scanning — bring an NFC tag close');
+        scanBtn.disabled = true;
+        stopBtn.disabled = false;
+
+        ndef.onreadingerror = (e) => {
+          console.warn('NFC reading error', e);
+          setStatus('error while reading tag');
+        };
+
+        ndef.onreading = event => {
+          handleReading(event);
+        };
+
+      } catch (err) {
+        console.error('startScan() error', err);
+        setStatus('failed to start scan: ' + err.message);
+        alert('Could not start NFC scan: ' + err.message);
+      }
+    }
+
+    function stopScan() {
+      try {
+        if (ndef && typeof ndef.stop === 'function') {
+          ndef.stop();
+        }
+      } catch (e) {
+        console.warn('stop error', e);
+      }
+      ndef = null;
+      setStatus('stopped');
+      scanBtn.disabled = false;
+      stopBtn.disabled = true;
+    }
+
+    function handleReading(event) {
+      // event has serialNumber and message
+      const serial = event.serialNumber || '(unknown)';
+      serialEl.textContent = serial;
+
+      const parsed = [];
+      for (const r of event.message.records) {
+        parsed.push(parseRecord(r));
+      }
+
+      // show a short readable summary
+      recordsEl.textContent = parsed.map((p, i) => `${i+1}. ${p.recordType}${p.mediaType? ' ('+p.mediaType+')':''}: ${p.value}`).join('\n');
+
+      // full debug JSON
+      debugEl.textContent = JSON.stringify({ serialNumber: serial, records: parsed }, null, 2);
+
+      setStatus('tag read');
+    }
+
+    scanBtn.addEventListener('click', startScan);
+    stopBtn.addEventListener('click', stopScan);
+
+    // small runtime check for NFC availability in Android settings
+    (function init() {
+      if (!('NDEFReader' in window)) {
+        setStatus('Web NFC not available');
+      }
+    })();
+  </script>
+</body>
+</html>
